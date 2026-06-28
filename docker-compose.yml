@@ -1,0 +1,104 @@
+version: '3.8'
+
+x-airflow-common: &airflow-common
+  build: ./airflow
+  environment:
+    - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+    - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+    - AIRFLOW__CONTAINER_TO_CONTAINER=true
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./airflow/logs:/opt/airflow/logs
+    - ./airflow/plugins:/opt/airflow/plugins
+  depends_on:
+    - postgres
+
+services:
+  # Database
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: adminpassword
+      POSTGRES_MULTIPLE_DATABASES: airflow,mlflow,weednet
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/data/postgres
+      # Initialization script to create multiple databases
+      - ./init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
+
+  # MLflow Server
+  mlflow-server:
+    image: ghcr.io/mlflow/mlflow:v2.3.1
+    ports:
+      - "5050:5050"
+    environment:
+      - MLFLOW_BACKEND_STORE_URI=postgresql://admin:adminpassword@postgres:5432/mlflow
+    command: mlflow server --host 0.0.0.0 --port 5050 --backend-store-uri postgresql://admin:adminpassword@postgres:5432/mlflow --default-artifact-root /app/mlruns
+    volumes:
+      - mlflow_data:/app/mlruns
+    depends_on:
+      - postgres
+
+  # Airflow Orchestrator
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+
+  # FastAPI API Gateway
+  fastapi-gateway:
+    build: ./fastapi-gateway
+    ports:
+      - "8000:8000"
+    environment:
+      - POSTGRES_URL=postgresql://admin:adminpassword@postgres:5432/weednet
+      - MLFLOW_TRACKING_URI=http://mlflow-server:5050
+    depends_on:
+      - postgres
+      - mlflow-server
+
+  # Weed CNN Classifier Service
+  weed-classifier:
+    build: ./weed-classifier
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow-server:5050
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    depends_on:
+      - mlflow-server
+
+  # Reinforcement Learning Cutting Agent
+  rl-agent:
+    build: ./rl-agent
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow-server:5050
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    depends_on:
+      - mlflow-server
+
+  # React Frontend Dashboard
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - fastapi-gateway
+
+volumes:
+  postgres_data:
+  mlflow_data:
